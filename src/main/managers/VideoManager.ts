@@ -48,6 +48,7 @@ import { createOutputDirectory } from '../util'
 import { dolphinTempRoot } from '../diskSpace'
 import { getMetaData, selectionIdsAsync } from '../dbAsync'
 import { Selection, type SelectionWire } from '../../lib/selection'
+import { rowTableFor } from '../../lib/rowTable'
 import { logMain, getLogPath } from '../logger'
 import {
   judgeTestRun,
@@ -117,6 +118,21 @@ async function selectedItems(
   }
   if (ids.length === 0) return null
   return (await archive.getItemsByIds?.(filterId, ids)) ?? []
+}
+
+/** What a play or record was asked for, for the log (no paths). */
+function selectionSummary(
+  selection: SelectionWire | undefined,
+  selectedIds: string[] | undefined,
+) {
+  if (selectedIds)
+    return { ids: selectedIds.slice(0, 20), count: selectedIds.length }
+  if (!selection) return { nothing: true }
+  const sel = Selection.fromWire(selection)
+  const ids = sel.explicitIds()
+  return ids
+    ? { ids: ids.slice(0, 20), count: ids.length }
+    : { all: true, count: sel.count }
 }
 
 /** Remove a temp folder; Windows may still hold a file a moment after Dolphin exits. */
@@ -214,6 +230,21 @@ export default class VideoManager {
     }
   }
 
+  /**
+   * A record that ends before any job starts: the message stays on screen (an "Error:" notice) and the
+   * footer is told the job is over, or it keeps its spinner and Stop/Cancel (3.0.4 did).
+   */
+  private endBeforeStart(
+    event: IpcMainEvent,
+    requestId: string | undefined,
+    msg: string,
+  ) {
+    logMain('generateVideo: ended before starting', { msg })
+    this.mainWindow.webContents.send('videoMsg', msg)
+    this.mainWindow.webContents.send('videoJobFinished')
+    return reply(event, 'generateVideo', requestId)
+  }
+
   private async generateVideoInner(
     event: IpcMainEvent,
     data?: RequestEnvelope<{
@@ -229,8 +260,7 @@ export default class VideoManager {
     }>(data)
     const archive = this.getArchive()
     if (!archive || !archive.getAllItems) {
-      this.mainWindow.webContents.send('videoMsg', 'No archive loaded.')
-      return reply(event, 'generateVideo', requestId)
+      return this.endBeforeStart(event, requestId, 'Error: no project is open.')
     }
 
     const config = this.getConfig()
@@ -263,11 +293,11 @@ export default class VideoManager {
     try {
       await fsPromises.mkdir(outputPath, { recursive: true })
     } catch (err) {
-      this.mainWindow.webContents.send(
-        'videoMsg',
-        `Error: Could not create output directory ${outputPath} `,
+      return this.endBeforeStart(
+        event,
+        requestId,
+        `Error: Could not create output directory ${outputPath}`,
       )
-      return reply(event, 'generateVideo', requestId)
     }
 
     const outputDirectory = createOutputDirectory(outputPath)
@@ -297,7 +327,10 @@ export default class VideoManager {
     const newArchive = new Archive(metadata)
     this.setArchive(newArchive)
 
-    const filterId = payload?.filterId || 'files'
+    const filterId = rowTableFor(
+      newArchive.filters,
+      payload?.filterId || 'files',
+    )
     // Nothing chosen: every row.
     let finalResults: any[] =
       (await selectedItems(
@@ -308,8 +341,16 @@ export default class VideoManager {
       )) ?? (await newArchive.getAllItems(filterId))
 
     if (!finalResults || finalResults.length === 0) {
-      this.mainWindow.webContents.send('videoMsg', 'No clips to generate.')
-      return reply(event, 'generateVideo', requestId)
+      logMain('generateVideo: nothing to record', {
+        filterId: payload?.filterId,
+        table: filterId,
+        asked: selectionSummary(payload?.selection, payload?.selectedIds),
+      })
+      return this.endBeforeStart(
+        event,
+        requestId,
+        "Error: the selected games or clips aren't in this project any more. Select them again and press Record.",
+      )
     }
 
     if (slice) finalResults = finalResults.slice(0, slice)
@@ -1102,13 +1143,25 @@ export default class VideoManager {
       return
     }
 
+    const table = rowTableFor(archive.filters, payload.filterId)
     const items = await selectedItems(
       archive,
-      payload.filterId,
+      table,
       payload.selection,
       payload.selectedIds,
     )
-    if (!items || items.length === 0) return
+    if (!items || items.length === 0) {
+      logMain('playClips: nothing to play', {
+        filterId: payload.filterId,
+        table,
+        asked: selectionSummary(payload.selection, payload.selectedIds),
+      })
+      this.mainWindow.webContents.send(
+        'videoMsg',
+        "Error: the selected games or clips aren't in this project any more. Select them again and press Play.",
+      )
+      return
+    }
 
     const playable = items.filter(
       (item) => 'path' in item && Boolean(item.path),

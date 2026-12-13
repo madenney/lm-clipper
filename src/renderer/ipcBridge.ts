@@ -158,7 +158,7 @@ export default {
     return request('getMissingReplays', null, 'getMissingReplays', handler)
   },
   missingReplaysAction(
-    action: 'locate' | 'download' | 'remove',
+    action: 'locate' | 'download' | 'remove' | 'recheck',
     handler: ResponseHandler<any>,
   ) {
     return request(

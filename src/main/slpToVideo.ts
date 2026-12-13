@@ -11,7 +11,7 @@ https://github.com/kevinsung/slp-to-video
 import { ChildProcess, spawn } from 'child_process'
 import { app } from 'electron'
 import crypto from 'crypto'
-import { promises as fsPromises } from 'fs'
+import fs, { promises as fsPromises } from 'fs'
 import path from 'path'
 import os from 'os'
 // Every Dolphin this app spawns goes through slippi-dolphin-runner: the throwaway
@@ -133,6 +133,34 @@ export class RecordingStoppedError extends Error {
 
 let ffmpegPath = getFFMPEGPath()
 logMain('slpToVideo: resolved ffmpeg path', { ffmpegPath })
+
+/**
+ * Something that can supply a clip's overlay picture instead of the text label (an extension
+ * point; nothing in the app sets one). It writes a transparent PNG of exactly width x height to
+ * `output` and answers 'used'; 'none' when it has nothing for this replay (the usual label is drawn
+ * then); 'failed' with a reason when it should have had one but couldn't (the label is drawn and
+ * the reason goes to the console).
+ */
+export type OverlayRequest = {
+  replayPath: string
+  /** The recorded window, in game frames. */
+  startFrame: number
+  endFrame: number
+  width: number
+  height: number
+  output: string
+}
+export type OverlayAnswer =
+  | { result: 'used' }
+  | { result: 'none' }
+  | { result: 'failed'; reason: string }
+export type OverlayProvider = (_req: OverlayRequest) => Promise<OverlayAnswer>
+
+let overlayProvider: OverlayProvider | null = null
+
+export function setOverlayProvider(provider: OverlayProvider | null) {
+  overlayProvider = provider
+}
 
 export function setFFMPEGPathOverride(overridePath: string) {
   // Windows Explorer's "Copy as path" wraps the path in double quotes; spawn
@@ -1021,12 +1049,40 @@ const processOneReplay = async (
   // — 1080p for the 2x-widescreen preset, else the dump's dims from the probe —
   // so composited text stays crisp after the single final encode.
   let overlayPngPath: string | null = null
-  if (config.overlayEnabled) {
+  const overlayDims = wantsWidescreen1080(config)
+    ? { width: 1920, height: 1080 }
+    : probe.dims
+  if (overlayProvider && overlayDims) {
+    const output = path.join(clipScratch, 'overlay-provided.png')
+    let answer: OverlayAnswer
+    try {
+      answer = await overlayProvider({
+        replayPath: replay.path,
+        startFrame,
+        endFrame,
+        width: overlayDims.width,
+        height: overlayDims.height,
+        output,
+      })
+    } catch (err) {
+      answer = { result: 'failed', reason: (err as Error).message }
+    }
+    if (answer.result === 'used' && fs.existsSync(output))
+      overlayPngPath = output
+    else if (answer.result === 'failed') {
+      logMain('record: provided overlay failed', {
+        replay: replay.path,
+        reason: answer.reason,
+      })
+      onNotice?.(
+        `The overlay for ${path.basename(replay.path)} couldn't be made (${answer.reason}); recorded with the usual label.`,
+      )
+    }
+  }
+  if (!overlayPngPath && config.overlayEnabled) {
     const vars = buildReplayVars(replay, config.overlaySourceRules)
     const overlayText = applyPattern(config.overlayPattern || '', vars).trim()
-    const dims = wantsWidescreen1080(config)
-      ? { width: 1920, height: 1080 }
-      : probe.dims
+    const dims = overlayDims
     if (overlayText && dims) {
       const pngPath = path.join(clipScratch, 'overlay.png')
       try {

@@ -3,6 +3,7 @@ import { Worker } from 'worker_threads'
 import { randomUUID } from 'crypto'
 import os from 'os'
 import path from 'path'
+import Database from 'better-sqlite3'
 import fs, { promises as fsPromises } from 'fs'
 import {
   DEFAULT_PROJECT_NAME,
@@ -32,7 +33,7 @@ import { ArchiveInterface, ConfigInterface } from '../constants/types'
 import Archive from '../models/Archive'
 
 import { cleanupStaleTempDirs, scratchRootFor } from './diskSpace'
-import { setFFMPEGPathOverride } from './slpToVideo'
+import { setFFMPEGPathOverride, setOverlayProvider } from './slpToVideo'
 
 import {
   getMetaData,
@@ -50,7 +51,7 @@ import { initTelemetry, reportStartupTelemetry, track } from './telemetry'
 import { migrateConfigTypes } from './configStore'
 import { startOwnerTools } from '../owner/main'
 
-import { RequestEnvelope, unpackRequest } from './ipcUtils'
+import { buildShallowArchive, RequestEnvelope, unpackRequest } from './ipcUtils'
 
 import type { FileSeen, GameHeader, LibraryEntry } from './replayLibrary'
 import type { MissingReport } from './missingReplays'
@@ -899,6 +900,85 @@ export default class Controller implements ControllerCore {
         if (!this.mainWindow.isDestroyed())
           this.mainWindow.webContents.send('archiveUpdated', null)
       },
+      createProject: async (projectPath: string) => {
+        // The normal New Project path: stops the open project's background work and closes it
+        // first (the database worker holds one file at a time), then creates and opens this one.
+        const file = ensureProjectExt(projectPath)
+        await this.createNewArchiveInternal({
+          name: path.basename(file).replace(/\.lunar$/i, ''),
+          location: path.dirname(file),
+        })
+        // Show it in the window without opening it a second time (as after a compaction).
+        if (!this.mainWindow.isDestroyed())
+          this.mainWindow.webContents.send(
+            'archiveUpdated',
+            buildShallowArchive(this.archive),
+          )
+        this.updateWindowTitle()
+      },
+      removeGamesOutside: async (folder: string) => {
+        // The open project's games whose file isn't under `folder`: out of the project (no file
+        // is deleted). Read on a connection of its own, read-only (getDb would close the project's).
+        const archive = this.archive
+        if (!archive) throw new Error('No project open.')
+        const root = path.resolve(folder) + path.sep
+        const db = new Database(archive.path, {
+          readonly: true,
+          fileMustExist: true,
+        })
+        let ids: number[]
+        try {
+          db.pragma('busy_timeout = 10000')
+          ids = (
+            db.prepare('SELECT id, path FROM files').all() as {
+              id: number
+              path: string | null
+            }[]
+          )
+            .filter((r) => !r.path || !path.resolve(r.path).startsWith(root))
+            .map((r) => r.id)
+        } finally {
+          db.close()
+        }
+        return ids.length ? this.clipManager.removeGames(ids) : 0
+      },
+      projectGames: async () => {
+        // The open project's games (id, path, players, stage, length), read on a read-only
+        // connection of its own, as above.
+        const archive = this.archive
+        if (!archive) throw new Error('No project open.')
+        const db = new Database(archive.path, {
+          readonly: true,
+          fileMustExist: true,
+        })
+        try {
+          db.pragma('busy_timeout = 10000')
+          return db
+            .prepare('SELECT id, path, players, stage, lastFrame FROM files')
+            .all() as {
+            id: number
+            path: string | null
+            players: string | null
+            stage: number | null
+            lastFrame: number | null
+          }[]
+        } finally {
+          db.close()
+        }
+      },
+      removeGames: (ids: number[]) => this.clipManager.removeGames(ids),
+      importPaths: (paths: string[]) => {
+        // The same queue as files dropped on the window (progress shows there; files already in
+        // the project are skipped).
+        this.importManager.enqueueImport(paths)
+      },
+      importBusy: () =>
+        this.importManager.importInProgress ||
+        (this.importManager.importStatus.queueLength ?? 0) > 0,
+      stepsBusy: () => this.filterExecutor.isAnyStepRunning(),
+      runStep: (filterId: string, opts: { append?: boolean }) =>
+        this.filterExecutor.runStepInMain(filterId, opts),
+      setOverlayProvider,
     })
     ipcMain.on('updateConfig', (event: IpcMainEvent, data: any) =>
       updateConfig(this, event, data),

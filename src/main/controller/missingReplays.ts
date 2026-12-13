@@ -4,7 +4,7 @@ import type { ControllerCore } from './context'
 import { askDialog } from '../askRenderer'
 import { logMain } from '../logger'
 import { RequestEnvelope, unpackRequest, reply } from '../ipcUtils'
-import type { MissingReport } from '../missingReplays'
+import { nearlyAllMissing, type MissingReport } from '../missingReplays'
 
 export type Ctx = Pick<
   ControllerCore,
@@ -111,14 +111,16 @@ export async function getMissingReplays(
   return reply(event, 'getMissingReplays', requestId, report)
 }
 
-/** The warning's buttons: Locate…, Download again, Remove from project. */
+/** The warning's buttons: Locate…, Download again, Remove from project, Check again. */
 export async function missingReplaysAction(
   ctx: Ctx,
   event: IpcMainEvent,
-  data?: RequestEnvelope<{ action: 'locate' | 'download' | 'remove' }>,
+  data?: RequestEnvelope<{
+    action: 'locate' | 'download' | 'remove' | 'recheck'
+  }>,
 ) {
   const { requestId, payload } = unpackRequest<{
-    action: 'locate' | 'download' | 'remove'
+    action: 'locate' | 'download' | 'remove' | 'recheck'
   }>(data)
   const archive = ctx.archive
   const done = (body: unknown) =>
@@ -143,6 +145,22 @@ export async function missingReplaysAction(
       const found = (report?.missing ?? 0) - (next?.missing ?? 0)
       return done({ found: Math.max(0, found), report: next })
     }
+    if (payload?.action === 'recheck') {
+      // After reconnecting a drive or mounting a share: look again.
+      startMissingCheck(ctx)
+      return done({ rechecking: true })
+    }
+    // Nearly the whole project gone at once is a drive or share that isn't connected: never empty the
+    // project or download it all again because of that (the warning doesn't offer these either).
+    if (
+      (payload?.action === 'download' || payload?.action === 'remove') &&
+      report &&
+      nearlyAllMissing(report)
+    )
+      return done({
+        error:
+          'Almost every replay in this project is missing. Connect the drive or share they are on, then Check again.',
+      })
     if (payload?.action === 'download') {
       const ids = report?.downloadable ?? []
       if (!ids.length) return done({ error: 'Nothing to download.' })

@@ -299,6 +299,30 @@ export function getProcessedSourceIdsAsync(
   return call(dbPath, 'getProcessedSourceIds', { tableId })
 }
 
+/** Append runs (appendRun.ts). */
+export function sourceWatermarkAsync(
+  dbPath: string,
+  tableId: string,
+): Promise<number> {
+  return call(dbPath, 'sourceWatermark', { tableId })
+}
+
+export function countIdsUpToAsync(
+  dbPath: string,
+  tableId: string,
+  upTo: number,
+): Promise<number> {
+  return call(dbPath, 'countIdsUpTo', { tableId, upTo })
+}
+
+export function deleteRowsAfterSourceAsync(
+  dbPath: string,
+  tableId: string,
+  upTo: number,
+): Promise<number> {
+  return call(dbPath, 'deleteRowsAfterSource', { tableId, upTo })
+}
+
 export function deleteRowsBySourceIdAsync(
   dbPath: string,
   tableId: string,

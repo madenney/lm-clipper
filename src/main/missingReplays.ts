@@ -19,6 +19,14 @@ export type MissingReport = {
   downloadable: string[]
 }
 
+/** At least 90% of a project's games missing: a drive or share that isn't connected, not deleted
+ *  files. Never offer to remove or re-download the project then (MissingReplaysBar uses the same 90%). */
+export function nearlyAllMissing(
+  report: Pick<MissingReport, 'total' | 'missing'>,
+): boolean {
+  return report.total > 0 && report.missing >= report.total * 0.9
+}
+
 /**
  * The highest folder of `filePath` that no longer exists, if the file is
  * missing because its folder is gone; null when the folder is still there (the

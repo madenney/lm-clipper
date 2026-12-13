@@ -11,16 +11,12 @@ import {
   getTableCountAsync,
   getProcessedSourceIdsAsync,
   deleteFilterRunAsync,
+  countIdsUpToAsync,
 } from '../main/dbAsync'
 import { getWorkerExecArgv } from '../lib'
 import { REPLAY_READING_FILTERS, traitsOf } from './filterTraits'
 
-type Slice = {
-  bottom: number
-  top: number
-  completed: number
-  id: number
-}
+import { createSlices, type Slice } from './slices'
 
 export default class Filter {
   id: string
@@ -76,6 +72,11 @@ export default class Filter {
     options?: {
       resume?: boolean
       resumeFromProgress?: number
+      /**
+       * Append run (appendRun.ts): read only the input rows with an id above this, and add
+       * their results to the ones already there (nothing is cleared).
+       */
+      afterInputId?: number
       /** Replay library folder, for the detector cache (detectionCache.ts). */
       libraryFolder?: string
     },
@@ -102,12 +103,28 @@ export default class Filter {
     }
     // Sort, sample, range and dedupe depend on the whole input: a resume of a
     // partial run would append duplicates, so they start again from nothing.
+    // Steps that need their whole input at once (sort, sample, range, dedupe) can't append.
+    const append =
+      typeof options?.afterInputId === 'number' &&
+      !traitsOf(this.type).restartOnResume
     const resume =
-      options?.resume === true && !traitsOf(this.type).restartOnResume
+      !append &&
+      options?.resume === true &&
+      !traitsOf(this.type).restartOnResume
     const prevResultsLength = await getTableCountAsync(dbPath, prevTableId)
     let maxFiles = prevResultsLength
+    // An append run reads only the input rows after the ones already read: positions
+    // skipped + 1 .. the end (new input rows always have larger ids).
+    const skippedPositions = append
+      ? await countIdsUpToAsync(dbPath, prevTableId, options!.afterInputId!)
+      : 0
+    if (append) maxFiles = Math.max(0, prevResultsLength - skippedPositions)
 
-    if (this.params.maxFiles !== undefined && this.params.maxFiles !== '') {
+    if (
+      !append &&
+      this.params.maxFiles !== undefined &&
+      this.params.maxFiles !== ''
+    ) {
       const parsed = parseInt(this.params.maxFiles, 10)
       if (!Number.isNaN(parsed) && parsed >= 0) {
         maxFiles = Math.min(prevResultsLength, parsed)
@@ -128,6 +145,9 @@ export default class Filter {
           logs: [],
         }
       }
+    } else if (append) {
+      // Append: keep every result there is (the table exists if the step ever ran).
+      await createFilter(dbPath, this.id)
     } else {
       // Fresh run: clear the output table
       await deleteFilter(dbPath, this.id)
@@ -148,6 +168,8 @@ export default class Filter {
 
     if (maxFiles === 0) {
       this.isProcessed = true
+      // Nothing new to add: no run is left in progress.
+      if (append) await deleteFilterRunAsync(dbPath, this.id)
       return { terminated: false, errors: [] }
     }
 
@@ -159,7 +181,7 @@ export default class Filter {
     const threadCount = traitsOf(this.type).singleWorker
       ? 1
       : Math.min(minThreads, maxFiles)
-    const slices = createSlices(maxFiles, threadCount)
+    const slices = createSlices(maxFiles, threadCount, skippedPositions)
     this._activeSlices = slices
     const workerResults = new Array(slices.length).fill(0)
     const workerSkipped = new Array(slices.length).fill(0)
@@ -411,32 +433,4 @@ export default class Filter {
       durationMs,
     }
   }
-}
-
-function createSlices(totalRows: number, numberOfSlices: number) {
-  if (totalRows <= 0 || numberOfSlices <= 0) return []
-
-  const slicesCount = Math.min(totalRows, numberOfSlices)
-  const sliceSize = Math.floor(totalRows / slicesCount)
-  const remainder = totalRows % slicesCount
-  const slices: Slice[] = []
-
-  let currentBottom = 1
-
-  for (let i = 0; i < slicesCount; i += 1) {
-    let currentTop = currentBottom + sliceSize - 1
-    if (i < remainder) {
-      currentTop += 1
-    }
-
-    slices.push({
-      bottom: currentBottom,
-      top: currentTop,
-      completed: 0,
-      id: i + 1,
-    })
-    currentBottom = currentTop + 1
-  }
-
-  return slices
 }

@@ -6,10 +6,17 @@ import {
   getMetaData,
   getTableCountAsync,
   deleteFilterRunAsync,
+  deleteRowsAfterSourceAsync,
+  sourceWatermarkAsync,
   updateFilterRunProgressAsync,
 } from '../dbAsync'
 import { track } from '../telemetry'
-import { RequestEnvelope, unpackRequest, reply } from '../ipcUtils'
+import {
+  RequestEnvelope,
+  unpackRequest,
+  reply,
+  buildShallowArchive,
+} from '../ipcUtils'
 import { resolveInputId, getDescendantIds } from '../../lib/filterGraph'
 import {
   UNAPPROVED_CODE_MESSAGE,
@@ -235,7 +242,10 @@ export default class FilterExecutor {
     filterId: string,
     resume: boolean,
     onController: (_c: AbortController) => void,
+    /** Append run: only the input rows after this id (appendRun.ts). */
+    afterInputId?: number,
   ) {
+    const append = typeof afterInputId === 'number'
     const archive = this.getArchive()
     if (!archive) {
       return sendReply({ error: 'archive undefined' })
@@ -324,6 +334,7 @@ export default class FilterExecutor {
               resumeFromProgress: filterJSON.resumeProgress?.processed,
             }
           : {}),
+        ...(append ? { afterInputId } : {}),
         libraryFolder: this.getLibraryFolder?.(),
       },
     )
@@ -445,6 +456,32 @@ export default class FilterExecutor {
       return sendReply(metadata)
     }
 
+    if (append && (terminated || runFailed || filterErrors.length > 0)) {
+      // An append run that didn't finish takes back what it added, so the step is exactly as it
+      // was (still done up to where it was) and the next append starts from the same place. A
+      // Cancel here must never reset the step: that would throw away every earlier result.
+      this.filterCancelIds.delete(filterId)
+      try {
+        await deleteRowsAfterSourceAsync(archive.path, filterId, afterInputId!)
+      } catch (error) {
+        console.error('[FilterExecutor] append rollback failed:', error)
+      }
+      await deleteFilterRunAsync(archive.path, filterId)
+      this.activeFilter = null
+      const metadata = await getMetaData(archive.path)
+      this.setArchive(new Archive(metadata))
+      this.broadcastRunningFilters()
+      return sendReply({
+        ...metadata,
+        appendUndone: true,
+        filterMessage: {
+          [filterId]: terminated
+            ? 'Stopped: nothing new added'
+            : 'Run failed — see the console for details',
+        },
+      })
+    }
+
     if (terminated && this.filterCancelIds.has(filterId)) {
       // Cancel: drop partial results, reset filter, delete run record
       this.filterCancelIds.delete(filterId)
@@ -533,8 +570,11 @@ export default class FilterExecutor {
             filterId,
             branchingOn,
           )
+          // An append only added rows: what reads from it is still right as far as it got
+          // (the next append there adds the rest).
           for (const df of newArchive.filters) {
             if (
+              !append &&
               descendants.has(df.id) &&
               !this.runningFilterControllers.has(df.id)
             ) {
@@ -596,6 +636,81 @@ export default class FilterExecutor {
       payload!,
       this._executeFilter(event, requestId, 'runFilter', payload!, false),
     )
+  }
+
+  /**
+   * Run one step from the main process, not from a window request (the owner's Jungle button).
+   * `append`: only the input rows the step hasn't read yet, added to its results (appendRun.ts).
+   * Resolves when the step is done, with its note or error; the window is told through
+   * `archiveUpdated` and the usual running/progress messages.
+   */
+  runStepInMain(
+    filterId: string,
+    opts: { append?: boolean } = {},
+  ): Promise<{ error?: string; message?: string; stopped?: boolean }> {
+    const run = (async (): Promise<{
+      error?: string
+      message?: string
+      stopped?: boolean
+    }> => {
+      if (this.runningFilterControllers.has(filterId))
+        return { error: 'That step is already running.' }
+      const archive = this.getArchive()
+      if (!archive) return { error: 'No project open.' }
+      const afterInputId = opts.append
+        ? await sourceWatermarkAsync(archive.path, filterId)
+        : undefined
+      let answer: any = null
+      let own: AbortController | null = null
+      const letSleep = holdAwake('filter')
+      try {
+        await this._runFilterBody(
+          (d) => {
+            if (answer === null) answer = d
+          },
+          filterId,
+          false,
+          (c) => {
+            own = c
+          },
+          afterInputId,
+        )
+      } catch (error) {
+        // As _executeFilter: never leave the step shown running.
+        if (own && this.runningFilterControllers.get(filterId) === own) {
+          this.runningFilterControllers.delete(filterId)
+          this.runningFilterIds.delete(filterId)
+          this.stoppingIds.delete(filterId)
+          this.filterCancelIds.delete(filterId)
+        }
+        this.activeFilter = null
+        this.broadcastRunningFilters()
+        return { error: error instanceof Error ? error.message : String(error) }
+      } finally {
+        letSleep()
+      }
+      const current = this.getArchive()
+      if (current && current.path === archive.path)
+        this.send('archiveUpdated', buildShallowArchive(current))
+      const step = current?.filters.find((f) => f.id === filterId)
+      return {
+        // Didn't finish: an append took back what it added, a full run isn't done.
+        ...(answer?.appendUndone || step?.isProcessed !== true
+          ? { stopped: true }
+          : {}),
+        ...(answer?.error ? { error: String(answer.error) } : {}),
+        ...(answer?.filterMessage?.[filterId]
+          ? { message: String(answer.filterMessage[filterId]) }
+          : {}),
+      }
+    })()
+    this.trackRun(filterId, run)
+    return run
+  }
+
+  /** Is any step running or stopping? */
+  isAnyStepRunning(): boolean {
+    return this.runningFilterControllers.size > 0
   }
 
   async resumeFilter(event: IpcMainEvent, data: RequestEnvelope<string>) {

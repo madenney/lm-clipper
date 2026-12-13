@@ -71,7 +71,10 @@ jest.mock('../main/dbAsync', () => ({
   getTableCountAsync: async () => 5,
   deleteFilterRunAsync: async () => {},
   updateFilterRunProgressAsync: async () => {},
+  sourceWatermarkAsync: async () => 42,
+  deleteRowsAfterSourceAsync: (...a: unknown[]) => rolledBack(...a),
 }))
+const rolledBack = jest.fn(async (..._a: unknown[]) => 3)
 
 // eslint-disable-next-line import/first
 import FilterExecutor from '../main/managers/FilterExecutor'
@@ -412,5 +415,60 @@ describe('FilterExecutor', () => {
       event.reply.mock.calls.some((c: any[]) => c[0] === 'runFilter'),
     ).toBe(true)
     run3.mockRestore()
+  })
+})
+
+describe('append runs from main (the owner Jungle button)', () => {
+  beforeEach(() => {
+    rolledBack.mockClear()
+    saved[1].isProcessed = true
+    saved.push({
+      id: 'filter_2',
+      type: 'comboFilter',
+      label: 'Next',
+      params: {},
+      isProcessed: true,
+    })
+    archive = new (Archive as any)({ path: '/p.lunar', filters: saved })
+  })
+
+  it('reads only past the last input row it read, and leaves later steps done', async () => {
+    const done = executor.runStepInMain('filter_1', { append: true })
+    await flush()
+    expect(runs[0].args[5]).toMatchObject({ afterInputId: 42 })
+    runs[0].resolve({ terminated: false, errors: [] })
+    expect(await done).toEqual({})
+    expect(saved.find((f) => f.id === 'filter_1').isProcessed).toBe(true)
+    // Only rows were added: what reads from it is not reset.
+    expect(saved.find((f) => f.id === 'filter_2').isProcessed).toBe(true)
+    expect(rolledBack).not.toHaveBeenCalled()
+  })
+
+  it('stopped or failed: takes back what it added and never resets the step', async () => {
+    for (const outcome of [
+      { terminated: true, errors: [] },
+      { terminated: false, failed: true, errors: ['worker died'] },
+    ]) {
+      rolledBack.mockClear()
+      runs.length = 0
+      const done = executor.runStepInMain('filter_1', { append: true })
+      await flush()
+      runs[0].resolve(outcome)
+      const res = await done
+      expect(res.message).toBeTruthy()
+      expect(res.stopped).toBe(true)
+      expect(rolledBack).toHaveBeenCalledWith('/p.lunar', 'filter_1', 42)
+      expect(resetFiltersFrom).not.toHaveBeenCalled()
+      expect(saved.find((f) => f.id === 'filter_1').isProcessed).toBe(true)
+    }
+  })
+
+  it('a full run from main resets what reads from it, as a Run click does', async () => {
+    const done = executor.runStepInMain('filter_1')
+    await flush()
+    expect(runs[0].args[5]?.afterInputId).toBeUndefined()
+    runs[0].resolve({ terminated: false, errors: [] })
+    await done
+    expect(saved.find((f) => f.id === 'filter_2').isProcessed).toBe(false)
   })
 })

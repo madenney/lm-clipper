@@ -52,6 +52,7 @@ import { emptyResultsCopy } from '../../lib/emptyResults'
 import { deleteReplaysCopy } from '../../../lib/deleteReplaysCopy'
 import { cardLayoutForStep } from '../../lib/tileArt'
 import { filterStepKey, stepFilter } from '../../lib/filterNav'
+import { rowTableFor } from '../../../lib/rowTable'
 
 type TrayProps = {
   archive: ShallowArchiveInterface | null
@@ -216,9 +217,8 @@ export function Tray({
     [archive, activeFilterId],
   )
   const isGameFilter = activeFilter?.type === 'files'
-  // The table the tray reads (an unprocessed game filter reads 'files').
-  const viewTable =
-    isGameFilter && !activeFilter?.isProcessed ? 'files' : activeFilterId
+  // The table the tray reads (an unprocessed game filter reads 'files'); Play and Record read the same one.
+  const viewTable = rowTableFor(archive?.filters, activeFilterId)
   const activeFilterIndex =
     archive?.filters.findIndex((f) => f.id === activeFilterId) ?? -1
   // How the GPU tiles place their icons (the DOM cards read their own rows).

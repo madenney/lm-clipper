@@ -24,6 +24,7 @@ import { markManualOrder } from './manualOrder'
 import { durationExpr, selectionFrames, selectionIds } from './selectionSql'
 import { Selection, type SelectionWire } from '../lib/selection'
 import * as removeRows from './removeRows'
+import * as appendRun from './appendRun'
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -43,6 +44,9 @@ type DbRequest = {
     }
   | { method: 'selectionFrames'; tableId: string; selection: SelectionWire }
   | { method: 'getProcessedSourceIds'; tableId: string }
+  | { method: 'sourceWatermark'; tableId: string }
+  | { method: 'countIdsUpTo'; tableId: string; upTo: number }
+  | { method: 'deleteRowsAfterSource'; tableId: string; upTo: number }
   | { method: 'deleteRowsBySourceId'; tableId: string; sourceIds: number[] }
   | {
       method: 'deleteRowsByFilePaths'
@@ -601,6 +605,15 @@ parentPort.on(
           break
         case 'getProcessedSourceIds':
           data = handleGetProcessedSourceIds(db, msg.tableId)
+          break
+        case 'sourceWatermark':
+          data = appendRun.sourceWatermark(db, msg.tableId)
+          break
+        case 'countIdsUpTo':
+          data = appendRun.countIdsUpTo(db, msg.tableId, msg.upTo)
+          break
+        case 'deleteRowsAfterSource':
+          data = appendRun.deleteRowsAfterSource(db, msg.tableId, msg.upTo)
           break
         case 'deleteRowsBySourceId':
           data = removeRows.deleteRowsBySourceId(db, msg.tableId, msg.sourceIds)

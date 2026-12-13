@@ -22,6 +22,21 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '3.0.5',
+    date: '2026-12-12',
+    summary: 'Recording and playing whole games works again on a new project.',
+    groups: [
+      {
+        heading: 'Fixes',
+        items: [
+          'Recording or playing games picked in the Game Filter before it had been run found nothing ("No clips to generate.") and the spinner never stopped. It now records the games you picked.',
+          'When a recording can\'t start, the reason stays on screen and Play / Record come back, instead of a spinner that never ends.',
+          'Clipper no longer offers to empty a project whose drive or network share isn\'t connected.',
+        ],
+      },
+    ],
+  },
+  {
     version: '3.0.4',
     date: '2026-11-20',
     summary:
