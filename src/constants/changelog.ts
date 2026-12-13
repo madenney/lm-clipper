@@ -30,8 +30,8 @@ export const CHANGELOG: ChangelogEntry[] = [
         heading: 'Fixes',
         items: [
           'Recording or playing games picked in the Game Filter before it had been run found nothing ("No clips to generate.") and the spinner never stopped. It now records the games you picked.',
-          'When a recording can\'t start, the reason stays on screen and Play / Record come back, instead of a spinner that never ends.',
-          'Clipper no longer offers to empty a project whose drive or network share isn\'t connected.',
+          "When a recording can't start, the reason stays on screen and Play / Record come back, instead of a spinner that never ends.",
+          "Clipper no longer offers to empty a project whose drive or network share isn't connected.",
         ],
       },
     ],
